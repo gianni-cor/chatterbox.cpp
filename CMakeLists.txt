@@ -106,6 +106,20 @@ if (TTS_CPP_BUILD_EXECUTABLES)
     add_executable(chatterbox src/cli_main.cpp)
     target_link_libraries(chatterbox PRIVATE tts-cpp)
 
+    # The engine kept resident behind a small HTTP API (see the header of
+    # src/server_main.cpp).  cpp-httplib and nlohmann/json are vendored
+    # single headers under third_party/.
+    add_executable(chatterbox-server src/server_main.cpp)
+    target_link_libraries(chatterbox-server PRIVATE tts-cpp)
+    target_include_directories(chatterbox-server PRIVATE
+        third_party/cpp-httplib third_party/nlohmann)
+    if (WIN32)
+        target_link_libraries(chatterbox-server PRIVATE ws2_32)
+    else()
+        find_package(Threads REQUIRED)
+        target_link_libraries(chatterbox-server PRIVATE Threads::Threads)
+    endif()
+
     add_executable(mel2wav src/mel2wav.cpp)
     target_link_libraries(mel2wav PRIVATE ggml)
     target_include_directories(mel2wav PRIVATE ggml/include src)
