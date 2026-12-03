@@ -4,6 +4,12 @@ project(tts-cpp LANGUAGES C CXX VERSION 0.1.0)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# MSVC: <cmath> only defines M_PI with _USE_MATH_DEFINES, and <windows.h>
+# (pulled in by the CLI's Windows shim) must not define min/max macros.
+if(MSVC)
+    add_compile_definitions(_USE_MATH_DEFINES NOMINMAX)
+endif()
+
 include(GNUInstallDirs)
 
 if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
