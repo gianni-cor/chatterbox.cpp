@@ -218,6 +218,45 @@ The default (`TTS_CPP_USE_SYSTEM_GGML=OFF`) preserves the standalone
 flow above untouched, so this is purely an opt-in escape hatch for
 package-manager-driven builds.
 
+## Ready-made multilingual weights
+
+The multilingual model (Chatterbox Multilingual v3) is published already
+converted and quantised to Q4_0, so the conversion step below can be skipped:
+[`vricosti/chatterbox-multilingual-gguf`](https://huggingface.co/vricosti/chatterbox-multilingual-gguf)
+(MIT, as the original weights).
+
+| File | Size | SHA-256 |
+|---|---|---|
+| `chatterbox-t3-mtl-q4_0.gguf` | 344,985,408 B | `d886fba27183c3000becb096b1a16526fafb67fe7abd541d7901040931524d16` |
+| `chatterbox-s3gen-mtl-q4_0.gguf` | 788,379,872 B | `b46b18adb0dc69be107c7e5a8c2a4b331e7e28193babd4167c803032a211de58` |
+
+```bash
+hf download vricosti/chatterbox-multilingual-gguf --local-dir models
+
+./build/tts-cli --model models/chatterbox-t3-mtl-q4_0.gguf                 --s3gen-gguf models/chatterbox-s3gen-mtl-q4_0.gguf                 --language en --text "Hello." --out hello.wav
+```
+
+### `chatterbox-server`: the models kept in memory
+
+`chatterbox-server` loads both files once and answers over HTTP on the
+loopback interface, so a host application does not pay the model load at
+every sentence:
+
+```bash
+CHATTERBOX_ACCESS_TOKEN=secret ./build/chatterbox-server     --model models/chatterbox-t3-mtl-q4_0.gguf     --s3gen-gguf models/chatterbox-s3gen-mtl-q4_0.gguf --gpu --port 8080
+
+# Bake a voice profile from a mono recording of more than 5 s, once:
+curl -H "Authorization: Bearer secret" http://127.0.0.1:8080/v1/voices      -d '{"reference_audio": "/path/reference.wav", "voice_file": "/path/voice.cbv"}'
+
+# Speak with it (omit voice_file for the built-in voice):
+curl -H "Authorization: Bearer secret" http://127.0.0.1:8080/v1/generate      -d '{"text": "Hello.", "language": "en", "voice_file": "/path/voice.cbv"}' -o hello.wav
+```
+
+`GET /v1/health`, `GET /v1/capabilities` (languages, sample rate) and
+`POST /v1/cancel` complete the API; the header of `src/server_main.cpp`
+lists every field. `--port 0` picks a free port, printed on the
+`listening on` line. Without `CHATTERBOX_ACCESS_TOKEN` no token is asked.
+
 ## 2. One-time: convert weights
 
 ```bash

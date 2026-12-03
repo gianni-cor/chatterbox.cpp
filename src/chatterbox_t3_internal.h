@@ -328,6 +328,41 @@ bool load_model_gguf_mtl(
     int                 requested_ctx,
     int                 n_gpu_layers);
 
+// Text-to-speech alignment read from the conditional pass: the attention
+// of the three heads the Python AlignmentStreamAnalyzer watches
+// (LLAMA_ALIGNED_HEADS), averaged, over the text positions only.  Each
+// eval fills `rows` with its speech frames (two for the prompt, one per
+// step), `text_len` values each.
+struct mtl_align_probe {
+    int                text_len = 0;
+    int                n_rows   = 0;
+    std::vector<float> rows;
+};
+
+// Port of the Python AlignmentStreamAnalyzer's online checks.  Without it
+// the multilingual T3 often never samples the stop token and speaks on
+// after the text is over.
+struct mtl_alignment_analyzer {
+    enum verdict { KEEP, SUPPRESS_STOP, FORCE_STOP };
+
+    explicit mtl_alignment_analyzer(int text_len) : S(text_len) {}
+
+    // Takes the frames of one eval; says what to do with the stop token
+    // before the next sample.
+    verdict step(const mtl_align_probe & probe);
+
+    int  S;
+    int  T              = 0;
+    int  curr_frame_pos = 0;
+    int  text_position  = 0;
+    int  last_cur       = 0;
+    int  steady         = 0;
+    bool started        = false;
+    bool complete       = false;
+    int  completed_at   = -1;
+    std::vector<float> A;   // T rows of S
+};
+
 bool eval_prompt_mtl(
     const chatterbox_model &     model,
     ggml_gallocr_t               allocr,
@@ -336,7 +371,8 @@ bool eval_prompt_mtl(
     float                        exaggeration,
     std::vector<float> &         logits_cond_out,
     std::vector<float> &         logits_uncond_out,
-    int &                        prompt_len);
+    int &                        prompt_len,
+    mtl_align_probe *            align = nullptr);
 
 bool eval_step_mtl(
     const chatterbox_model & model,
@@ -345,7 +381,8 @@ bool eval_step_mtl(
     int                      n_past,
     int32_t                  token,
     std::vector<float> &     logits_cond_out,
-    std::vector<float> &     logits_uncond_out);
+    std::vector<float> &     logits_uncond_out,
+    mtl_align_probe *        align = nullptr);
 
 // On a degenerate logits distribution (everything -inf after the sampling
 // cascade), returns `stop_token` so the caller's stop check fires cleanly

@@ -67,9 +67,32 @@
 
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/select.h>
 #include <fcntl.h>
+#ifdef _WIN32
+// Windows (MSVC): the POSIX names this file uses, mapped to the CRT and
+// Winsock.  select() on a console handle is not supported by Winsock, so
+// the interactive TTY path of --input-file - is untested here; file input
+// and one-shot synthesis do not use it.
+#include <io.h>
+#include <direct.h>
+#include <winsock2.h>
+#pragma comment(lib, "ws2_32.lib")
+#define STDIN_FILENO 0
+#define S_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
+#define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
+typedef long long ssize_t;
+#define isatty _isatty
+#define open _open
+#define read _read
+#define close _close
+#define mkdir(p, m) _mkdir(p)
+struct sigaction { void (*sa_handler)(int); int sa_flags; int sa_mask; };
+static inline int sigemptyset(int *) { return 0; }
+static inline int sigaction(int sig, const struct sigaction *sa, void *) { signal(sig, sa->sa_handler); return 0; }
+#else
+#include <sys/select.h>
 #include <unistd.h>
+#endif
 
 using namespace tts_cpp::chatterbox::detail;
 

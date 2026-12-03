@@ -4,6 +4,12 @@ project(tts-cpp LANGUAGES C CXX VERSION 0.1.0)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# MSVC: <cmath> only defines M_PI with _USE_MATH_DEFINES, and <windows.h>
+# (pulled in by the CLI's Windows shim) must not define min/max macros.
+if(MSVC)
+    add_compile_definitions(_USE_MATH_DEFINES NOMINMAX)
+endif()
+
 include(GNUInstallDirs)
 
 if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
@@ -99,6 +105,20 @@ if (TTS_CPP_BUILD_EXECUTABLES)
 
     add_executable(chatterbox src/cli_main.cpp)
     target_link_libraries(chatterbox PRIVATE tts-cpp)
+
+    # The engine kept resident behind a small HTTP API (see the header of
+    # src/server_main.cpp).  cpp-httplib and nlohmann/json are vendored
+    # single headers under third_party/.
+    add_executable(chatterbox-server src/server_main.cpp)
+    target_link_libraries(chatterbox-server PRIVATE tts-cpp)
+    target_include_directories(chatterbox-server PRIVATE
+        third_party/cpp-httplib third_party/nlohmann)
+    if (WIN32)
+        target_link_libraries(chatterbox-server PRIVATE ws2_32 shell32)
+    else()
+        find_package(Threads REQUIRED)
+        target_link_libraries(chatterbox-server PRIVATE Threads::Threads)
+    endif()
 
     add_executable(mel2wav src/mel2wav.cpp)
     target_link_libraries(mel2wav PRIVATE ggml)

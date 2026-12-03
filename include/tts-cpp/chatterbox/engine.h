@@ -102,6 +102,15 @@ struct EngineOptions {
     // S3Gen side.  0 = library default (2-step meanflow).
     int cfm_steps = 0;
 
+    // Multilingual (variant = t3_mtl) only.  `language` is the default
+    // language code for synthesize() calls that do not name one; it may be
+    // left empty when every call passes SynthesisParams::language.  The
+    // other three mirror ChatterboxMultilingualTTS.generate().
+    std::string language;
+    float cfg_weight   = 0.5f;
+    float min_p        = 0.05f;
+    float exaggeration = 0.5f;
+
     // ---------------- Streaming synthesis ----------------------------
     //
     // When `stream_chunk_tokens > 0` AND the caller passes a non-empty
@@ -155,6 +164,20 @@ struct SynthesisResult {
     int    audio_samples = 0;
 };
 
+// Per-call overrides for synthesize().  A field left at its "unset" value
+// (empty string, negative number) keeps the EngineOptions value.
+struct SynthesisParams {
+    std::string language;        // t3_mtl only
+    int   seed           = -1;
+    float temperature    = -1.0f;
+    float top_p          = -1.0f;
+    float repeat_penalty = -1.0f;
+    float cfg_weight     = -1.0f;   // t3_mtl only
+    float min_p          = -1.0f;   // t3_mtl only
+    float exaggeration   = -1.0f;   // t3_mtl only
+    int   cfm_steps      = -1;
+};
+
 class Engine {
 public:
     // Loads T3, kicks off the S3Gen preload, bakes voice conditioning if
@@ -186,6 +209,43 @@ public:
     // the batch path when streaming is disabled.
     SynthesisResult synthesize(const std::string & text,
                                const StreamCallback & on_chunk);
+
+    // Same as synthesize(text) with per-call overrides.
+    SynthesisResult synthesize(const std::string & text,
+                               const SynthesisParams & params);
+
+    // ---------------- Voices ------------------------------------------
+    //
+    // A long-lived Engine can change voice between calls.  None of these
+    // may run concurrently with synthesize() on the same instance.
+
+    // Use the pre-baked profile in `voice_dir` (the layout written by
+    // save_voice / `tts-cli --save-voice`).  Throws if the directory or a
+    // tensor the T3 side needs is missing.
+    void set_voice_dir(const std::string & voice_dir);
+
+    // The same from one file written by save_voice_file.
+    void set_voice_file(const std::string & voice_file);
+
+    // Back to the reference voice embedded in the GGUFs.
+    void use_builtin_voice();
+
+    // Compute the voice profile of `reference_audio` (mono wav >= 5 s)
+    // with the loaded models and write it to `voice_dir`.  The engine's
+    // current voice is left unchanged.
+    void save_voice(const std::string & reference_audio,
+                    const std::string & voice_dir);
+
+    // The same profile as one file (the five tensors behind a small
+    // header), for hosts that keep a voice as a single file.
+    void save_voice_file(const std::string & reference_audio,
+                         const std::string & voice_file);
+
+    // True when the loaded T3 is the multilingual model.
+    bool is_multilingual() const;
+
+    // Language codes the loaded model accepts (empty for Turbo).
+    std::vector<std::string> languages() const;
 
     // Best-effort cancel of an in-flight synthesize() call on another
     // thread.  Safe to call concurrently with synthesize() or from any

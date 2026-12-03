@@ -283,6 +283,26 @@ static ggml_tensor * find_tensor(const model_ctx & m, const std::string & name) 
     return it->second;
 }
 
+// Read a weight tensor into host memory as F32 whatever its storage type.
+// CPU-side math that indexes the raw bytes as float would otherwise read a
+// block-quantised (or F16) tensor as garbage.
+static std::vector<float> tensor_get_f32(ggml_tensor * t) {
+    const size_t n = (size_t) ggml_nelements(t);
+    std::vector<float> out(n);
+    if (t->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_get(t, out.data(), 0, ggml_nbytes(t));
+        return out;
+    }
+    const ggml_type_traits * tr = ggml_get_type_traits(t->type);
+    if (tr == nullptr || tr->to_float == nullptr) {
+        throw std::runtime_error(std::string("tensor type cannot be read as F32: ") + ggml_type_name(t->type));
+    }
+    std::vector<uint8_t> raw(ggml_nbytes(t));
+    ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+    tr->to_float(raw.data(), out.data(), (int64_t) n);
+    return out;
+}
+
 // F32 conv1d via im2col + mul_mat.  kernel ne=[K, IC, OC]
 static ggml_tensor * conv1d_f32(ggml_context * ctx, ggml_tensor * kernel, ggml_tensor * input,
                                 int stride, int padding, int dilation) {
@@ -1919,9 +1939,10 @@ int s3gen_synthesize_to_wav(
 
     ggml_tensor * saw = find_tensor(m, "flow/spk_embed_affine/w");  // (80, 192) numpy -> ne=[192, 80]
     ggml_tensor * sab = find_tensor(m, "flow/spk_embed_affine/b");  // (80,)
-    std::vector<float> saw_data(ggml_nelements(saw)), sab_data(ggml_nelements(sab));
-    ggml_backend_tensor_get(saw, saw_data.data(), 0, ggml_nbytes(saw));
-    ggml_backend_tensor_get(sab, sab_data.data(), 0, ggml_nbytes(sab));
+    // The converter block-quantises this weight (192 is a multiple of the
+    // block size), so it cannot be copied out as raw floats.
+    const std::vector<float> saw_data = tensor_get_f32(saw);
+    const std::vector<float> sab_data = tensor_get_f32(sab);
     std::vector<float> spks(MEL, 0.0f);
     for (int o = 0; o < MEL; ++o) {
         float acc = sab_data[o];
