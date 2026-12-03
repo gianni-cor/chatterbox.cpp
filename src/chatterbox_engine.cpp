@@ -583,8 +583,10 @@ struct Engine::Impl {
 
         std::vector<float> logits_c, logits_u;
         int prompt_len = 0;
+        mtl_align_probe probe;
+        mtl_alignment_analyzer analyzer((int) text_tokens.size());
         if (!eval_prompt_mtl(model, allocr, n_threads, text_tokens, o.exaggeration,
-                             logits_c, logits_u, prompt_len)) {
+                             logits_c, logits_u, prompt_len, &probe)) {
             throw std::runtime_error("Engine: T3 prompt eval failed");
         }
 
@@ -593,7 +595,26 @@ struct Engine::Impl {
         std::vector<int32_t> generated;
         generated.reserve((size_t) o.n_predict + 1);
 
-        int32_t current = sample_next_token_mtl(logits_c, logits_u, generated, sp, rng, stop);
+        // The alignment decides about the stop token before each sample:
+        // never while the text is not read to its end, at once when the
+        // speech goes on past it.
+        auto sample = [&]() -> int32_t {
+            switch (analyzer.step(probe)) {
+                case mtl_alignment_analyzer::FORCE_STOP:
+                    return stop;
+                case mtl_alignment_analyzer::SUPPRESS_STOP:
+                    if (stop >= 0 && (size_t) stop < logits_c.size()) {
+                        logits_c[stop] = -32768.0f;
+                        logits_u[stop] = -32768.0f;
+                    }
+                    break;
+                case mtl_alignment_analyzer::KEEP:
+                    break;
+            }
+            return sample_next_token_mtl(logits_c, logits_u, generated, sp, rng, stop);
+        };
+
+        int32_t current = sample();
         generated.push_back(current);
 
         for (int i = 0; i < o.n_predict; ++i) {
@@ -602,11 +623,12 @@ struct Engine::Impl {
             }
             if (current == stop) break;
             if (n_past + 1 > model.hparams.n_ctx) break;
-            if (!eval_step_mtl(model, allocr, n_threads, n_past, current, logits_c, logits_u)) {
+            if (!eval_step_mtl(model, allocr, n_threads, n_past, current, logits_c, logits_u,
+                               &probe)) {
                 throw std::runtime_error("Engine: T3 step eval failed");
             }
             ++n_past;
-            current = sample_next_token_mtl(logits_c, logits_u, generated, sp, rng, stop);
+            current = sample();
             generated.push_back(current);
 
             // Three identical tokens in a row are the multilingual model's

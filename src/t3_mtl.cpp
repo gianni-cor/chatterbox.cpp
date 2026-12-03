@@ -259,6 +259,11 @@ ggml_tensor * build_perceiver(ggml_context * ctx,
 //             kv_layer_elems → uncond pass writes/reads the uncond slab
 // In the B=2 path b_offset_elems is ignored: ne[3]=2 spans both halves
 // and per-batch stride is `kv_layer_elems * sizeof(float)`.
+
+// (layer, head) pairs whose attention follows the text: the Python
+// reference's LLAMA_ALIGNED_HEADS.
+constexpr int ALIGN_HEADS[3][2] = { {12, 15}, {13, 11}, {9, 2} };
+
 ggml_tensor * build_llama_block(ggml_context * ctx, ggml_cgraph * gf,
                                 const chatterbox_model & m,
                                 int il,
@@ -399,6 +404,33 @@ ggml_tensor * build_llama_block(ggml_context * ctx, ggml_cgraph * gf,
         }
         ggml_build_forward_expand(gf, ggml_cpy(ctx, K, k_dst));
         ggml_build_forward_expand(gf, ggml_cpy(ctx, V, v_dst));
+    }
+
+    // Alignment probe: for the heads that follow the text, the attention
+    // row of each speech frame of this pass, conditional batch only (the
+    // flash-attention kernel does not expose its weights).  Expanded after
+    // the cache write above so the row sees this pass's keys.
+    if (b_offset_elems == 0) {
+        for (int k = 0; k < 3; ++k) {
+            if (ALIGN_HEADS[k][0] != il) continue;
+            const int h = ALIGN_HEADS[k][1];
+            const int rows = N > 1 ? 2 : 1;
+            for (int r = 0; r < rows; ++r) {
+                const int p = N - rows + r;
+                ggml_tensor * qv = ggml_view_2d(ctx, Q, HD, 1, (size_t) HD * sizeof(float),
+                    ((size_t) h * N + p) * HD * sizeof(float));
+                ggml_tensor * kh = ggml_view_2d(ctx, memory_k, HD, n_past + p + 1,
+                    kv_pos_stride,
+                    (size_t) il * kv_layer_stride + (size_t) h * kv_head_stride);
+                ggml_tensor * s = ggml_mul_mat(ctx, kh, qv);
+                s = ggml_soft_max(ctx, ggml_scale(ctx, s, 1.0f / std::sqrt((float) HD)));
+                char name[32];
+                snprintf(name, sizeof(name), "align_%d_%d", k, r);
+                ggml_set_name(s, name);
+                ggml_set_output(s);
+                ggml_build_forward_expand(gf, s);
+            }
+        }
     }
 
     // Attention: read the full [0, L) slice from the cache.
@@ -795,6 +827,30 @@ ggml_cgraph * build_step_graph_mtl(const chatterbox_model & model,
     return gf;
 }
 
+// Reads the alignment rows the graph computed (see build_llama_block),
+// keeping the text positions and averaging the three heads.
+void read_alignment(const chatterbox_model & model, ggml_cgraph * gf,
+                    int n_rows, mtl_align_probe * align) {
+    if (!align) return;
+    const auto & hp = model.hparams;
+    const int len_cond = 1 + hp.perceiver_queries + (hp.emotion_adv ? 1 : 0);
+    const int S = align->text_len;
+    align->n_rows = n_rows;
+    align->rows.assign((size_t) n_rows * S, 0.0f);
+    std::vector<float> tmp((size_t) S);
+    for (int k = 0; k < 3; ++k) {
+        for (int r = 0; r < n_rows; ++r) {
+            char name[32];
+            snprintf(name, sizeof(name), "align_%d_%d", k, r);
+            ggml_tensor * t = ggml_graph_get_tensor(gf, name);
+            if (!t || ggml_nelements(t) < len_cond + S) continue;
+            ggml_backend_tensor_get(t, tmp.data(), (size_t) len_cond * sizeof(float),
+                                    (size_t) S * sizeof(float));
+            for (int c = 0; c < S; ++c) align->rows[(size_t) r * S + c] += tmp[c] / 3.0f;
+        }
+    }
+}
+
 void fill_causal_mask_f16(std::vector<ggml_fp16_t> & out, int N) {
     const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
     const ggml_fp16_t neg_inf = ggml_fp32_to_fp16(-INFINITY);
@@ -813,7 +869,8 @@ bool run_prompt_pass(const chatterbox_model & model,
                      float exaggeration,
                      bool is_uncond,
                      std::vector<float> & logits_out,
-                     int & prompt_len_out) {
+                     int & prompt_len_out,
+                     mtl_align_probe * align = nullptr) {
     const auto & hp = model.hparams;
     const int len_cond = 1 + hp.perceiver_queries + (hp.emotion_adv ? 1 : 0);
     const int N = len_cond + (int) text_tokens.size() + 2;
@@ -869,6 +926,10 @@ bool run_prompt_pass(const chatterbox_model & model,
     ggml_tensor * logits = ggml_graph_get_tensor(gf, "logits");
     logits_out.resize(ggml_nelements(logits));
     ggml_backend_tensor_get(logits, logits_out.data(), 0, ggml_nbytes(logits));
+    if (align) {
+        align->text_len = (int) text_tokens.size();
+        read_alignment(model, gf, 2, align);
+    }
     return true;
 }
 
@@ -882,7 +943,8 @@ bool run_prompt_pass_b2(const chatterbox_model & model,
                         float exaggeration,
                         std::vector<float> & logits_cond_out,
                         std::vector<float> & logits_uncond_out,
-                        int & prompt_len_out) {
+                        int & prompt_len_out,
+                        mtl_align_probe * align = nullptr) {
     const auto & hp = model.hparams;
     const int len_cond = 1 + hp.perceiver_queries + (hp.emotion_adv ? 1 : 0);
     const int N = len_cond + (int) text_tokens.size() + 2;
@@ -940,6 +1002,10 @@ bool run_prompt_pass_b2(const chatterbox_model & model,
     logits_uncond_out.resize(hp.n_speech_vocab);
     ggml_backend_tensor_get(logits, logits_cond_out.data(),   0,                per_batch_bytes);
     ggml_backend_tensor_get(logits, logits_uncond_out.data(), per_batch_bytes, per_batch_bytes);
+    if (align) {
+        align->text_len = (int) text_tokens.size();
+        read_alignment(model, gf, 2, align);
+    }
     return true;
 }
 
@@ -950,7 +1016,8 @@ bool run_step_pass_b2(const chatterbox_model & model,
                       int n_past,
                       int32_t token,
                       std::vector<float> & logits_cond_out,
-                      std::vector<float> & logits_uncond_out) {
+                      std::vector<float> & logits_uncond_out,
+                      mtl_align_probe * align = nullptr) {
     const auto & hp = model.hparams;
 
     ggml_cgraph * gf = build_step_graph_mtl_b2(model, n_past);
@@ -984,6 +1051,7 @@ bool run_step_pass_b2(const chatterbox_model & model,
     logits_uncond_out.resize(hp.n_speech_vocab);
     ggml_backend_tensor_get(logits, logits_cond_out.data(),   0,                per_batch_bytes);
     ggml_backend_tensor_get(logits, logits_uncond_out.data(), per_batch_bytes, per_batch_bytes);
+    read_alignment(model, gf, 1, align);
     return true;
 }
 
@@ -993,7 +1061,8 @@ bool run_step_pass(const chatterbox_model & model,
                    int n_past,
                    int32_t token,
                    bool is_uncond,
-                   std::vector<float> & logits_out) {
+                   std::vector<float> & logits_out,
+                   mtl_align_probe * align = nullptr) {
     ggml_cgraph * gf = build_step_graph_mtl(model, n_past, is_uncond);
     // alloc_graph reserves lazily; see run_step_pass_b2 comment.
     if (!ggml_gallocr_alloc_graph(allocr, gf)) {
@@ -1015,6 +1084,7 @@ bool run_step_pass(const chatterbox_model & model,
     ggml_tensor * logits = ggml_graph_get_tensor(gf, "logits");
     logits_out.resize(ggml_nelements(logits));
     ggml_backend_tensor_get(logits, logits_out.data(), 0, ggml_nbytes(logits));
+    read_alignment(model, gf, 1, align);
     return true;
 }
 
@@ -1506,6 +1576,73 @@ bool load_model_gguf_mtl(const std::string & path,
     return true;
 }
 
+// The checks below follow the Python reference line for line; its
+// thresholds are kept.
+mtl_alignment_analyzer::verdict mtl_alignment_analyzer::step(const mtl_align_probe & probe) {
+    if (S <= 0 || probe.text_len != S || probe.n_rows <= 0) return KEEP;
+    const int first = T;
+    A.insert(A.end(), probe.rows.begin(), probe.rows.end());
+    T += probe.n_rows;
+    // Monotonic masking: a frame cannot be further in the text than its
+    // own index.
+    for (int t = first; t < T; ++t) {
+        for (int c = curr_frame_pos + 1; c < S; ++c) A[(size_t) t * S + c] = 0.0f;
+    }
+    auto at = [&](int t, int c) { return A[(size_t) t * S + c]; };
+
+    int cur = 0;
+    for (int c = 1; c < S; ++c) if (at(T - 1, c) > at(T - 1, cur)) cur = c;
+    const int delta = cur - text_position;
+    const int drift = cur - last_cur;
+    steady = (drift > -4 && drift < 7) ? steady + 1 : 0;
+    last_cur = cur;
+    // The reference never recovers from one jump of seven tokens or more:
+    // its position stays behind for good and the end of the text is never
+    // seen.  Not in the reference: a reading that then moves on smoothly
+    // for five frames is taken as the position again.
+    if ((delta > -4 && delta < 7) || steady >= 5) text_position = cur;
+
+    if (!started) {
+        float tail = 0.0f, head = 0.0f;
+        for (int t = std::max(0, T - 2); t < T; ++t)
+            for (int c = std::max(0, S - 2); c < S; ++c) tail = std::max(tail, at(t, c));
+        for (int t = 0; t < T; ++t)
+            for (int c = 0; c < std::min(4, S); ++c) head = std::max(head, at(t, c));
+        started = !(tail > 0.1f || head < 0.5f);
+    }
+
+    complete = complete || text_position >= S - 3;
+    if (complete && completed_at < 0) completed_at = T;
+
+    bool long_tail = false, repetition = false;
+    if (complete) {
+        // The last text tokens held for too long (5 frames, 200 ms).
+        for (int c = std::max(0, S - 3); c < S; ++c) {
+            float sum = 0.0f;
+            for (int t = completed_at; t < T; ++t) sum += at(t, c);
+            if (sum >= 5.0f) long_tail = true;
+        }
+        // Attention back on earlier text once the text is over.
+        float back = 0.0f;
+        for (int t = completed_at; t < T; ++t) {
+            float m = 0.0f;
+            for (int c = 0; c < S - 5; ++c) m = std::max(m, at(t, c));
+            back += m;
+        }
+        repetition = back > 5.0f;
+    }
+    if (std::getenv("CHATTERBOX_ALIGN_DEBUG")) {
+        float mx = 0.0f, sum = 0.0f;
+        for (int c = 0; c < S; ++c) { mx = std::max(mx, probe.rows[(size_t)(probe.n_rows - 1) * S + c]); sum += probe.rows[(size_t)(probe.n_rows - 1) * S + c]; }
+        fprintf(stderr, "align T=%d S=%d cur=%d pos=%d max=%.3f sum=%.3f started=%d complete=%d tail=%d rep=%d\n",
+                T, S, cur, text_position, mx, sum, (int) started, (int) complete, (int) long_tail, (int) repetition);
+    }
+    ++curr_frame_pos;
+    if (long_tail || repetition) return FORCE_STOP;
+    if (cur < S - 3 && S > 5) return SUPPRESS_STOP;
+    return KEEP;
+}
+
 bool eval_prompt_mtl(const chatterbox_model & model,
                      ggml_gallocr_t allocr,
                      int n_threads,
@@ -1513,7 +1650,8 @@ bool eval_prompt_mtl(const chatterbox_model & model,
                      float exaggeration,
                      std::vector<float> & logits_cond_out,
                      std::vector<float> & logits_uncond_out,
-                     int & prompt_len) {
+                     int & prompt_len,
+                     mtl_align_probe * align) {
     // Metal: dispatch the cond+uncond pair through a single B=2 graph so
     // the 30 Llama-block weight reads + Metal kernel dispatches are
     // amortised over both batches.  CPU keeps the two-call path (each
@@ -1524,12 +1662,12 @@ bool eval_prompt_mtl(const chatterbox_model & model,
     if (use_b2) {
         return run_prompt_pass_b2(model, allocr, n_threads, text_tokens,
                                   exaggeration, logits_cond_out,
-                                  logits_uncond_out, prompt_len);
+                                  logits_uncond_out, prompt_len, align);
     }
 
     int plen_c = 0, plen_u = 0;
     if (!run_prompt_pass(model, allocr, n_threads, text_tokens, exaggeration,
-                         /*is_uncond=*/false, logits_cond_out, plen_c)) return false;
+                         /*is_uncond=*/false, logits_cond_out, plen_c, align)) return false;
     if (!run_prompt_pass(model, allocr, n_threads, text_tokens, exaggeration,
                          /*is_uncond=*/true, logits_uncond_out, plen_u)) return false;
     prompt_len = plen_c;
@@ -1551,7 +1689,8 @@ bool eval_step_mtl(const chatterbox_model & model,
                    int n_past,
                    int32_t token,
                    std::vector<float> & logits_cond_out,
-                   std::vector<float> & logits_uncond_out) {
+                   std::vector<float> & logits_uncond_out,
+                   mtl_align_probe * align) {
     // The step graph indexes `speech_pos_emb` directly with `n_past`.
     // `speech_pos_emb` only has `max_speech_tokens` rows (see
     // scripts/convert-t3-mtl-to-gguf.py: MAX_SPEECH_TOKENS=4096), so we have
@@ -1569,10 +1708,10 @@ bool eval_step_mtl(const chatterbox_model & model,
     const bool use_b2 = !ggml_backend_is_cpu(model.backend);
     if (use_b2) {
         return run_step_pass_b2(model, allocr, n_threads, n_past, token,
-                                logits_cond_out, logits_uncond_out);
+                                logits_cond_out, logits_uncond_out, align);
     }
     if (!run_step_pass(model, allocr, n_threads, n_past, token, /*uncond=*/false,
-                       logits_cond_out)) return false;
+                       logits_cond_out, align)) return false;
     if (!run_step_pass(model, allocr, n_threads, n_past, token, /*uncond=*/true,
                        logits_uncond_out)) return false;
     return true;
