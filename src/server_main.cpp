@@ -15,12 +15,15 @@
 //
 //   GET  /v1/health        {"status":"ok"}; answers once the models are loaded
 //   GET  /v1/capabilities  variant, languages, sample rate, defaults
-//   POST /v1/voices        {"reference_audio": PATH, "voice_dir": PATH}
+//   POST /v1/voices        {"reference_audio": PATH, and "voice_file": PATH
+//                          or "voice_dir": PATH}
 //                          bakes the voice profile of a mono wav (>= 5 s)
-//                          into voice_dir (the `tts-cli --save-voice` layout)
+//                          into one file, or into a directory (the
+//                          `tts-cli --save-voice` layout)
 //   POST /v1/generate      {"text": "...", "language": "en",
-//                           "voice_dir": PATH (optional; built-in voice
-//                           without it), "seed", "temperature", "top_p",
+//                           "voice_file" or "voice_dir": PATH (optional;
+//                           the built-in voice without either),
+//                           "seed", "temperature", "top_p",
 //                           "repeat_penalty", "cfg_weight", "min_p",
 //                           "exaggeration", "cfm_steps"}
 //                          -> audio/wav (16-bit mono, 24 kHz), with the
@@ -207,12 +210,31 @@ bool num_field(const json & body, const char * key, double lo, double hi, double
 }
 
 // Identifies the profile in a voice directory well enough to notice that
-// it was rewritten in place (a voice cloned again under the same path).
-std::string voice_stamp(const std::string & dir) {
+// A voice named by a request: one file, or a directory of .npy files.
+struct voice_ref {
+    std::string path;
+    bool        is_file = false;
+    bool empty() const { return path.empty(); }
+};
+
+voice_ref voice_field(const json & body) {
+    const std::string file = str_field(body, "voice_file", false);
+    const std::string dir  = str_field(body, "voice_dir", false);
+    if (!file.empty() && !dir.empty()) {
+        throw bad_request("give voice_file or voice_dir, not both");
+    }
+    return file.empty() ? voice_ref{dir, false} : voice_ref{file, true};
+}
+
+// Identifies a profile well enough to notice that it was rewritten in
+// place (a voice cloned again under the same path).
+std::string voice_stamp(const voice_ref & v) {
+    if (v.empty()) return "";
     std::error_code ec;
-    const auto t = std::filesystem::last_write_time(dir + "/speaker_emb.npy", ec);
-    if (ec) return dir;
-    return dir + "@" + std::to_string((long long) t.time_since_epoch().count());
+    const std::string probe = v.is_file ? v.path : v.path + "/speaker_emb.npy";
+    const auto t = std::filesystem::last_write_time(probe, ec);
+    if (ec) return v.path;
+    return v.path + "@" + std::to_string((long long) t.time_since_epoch().count());
 }
 
 } // namespace
@@ -310,26 +332,29 @@ int main(int argc, char ** argv) {
     server.Post("/v1/voices", guarded([&](const httplib::Request & req, httplib::Response & res) {
         const json body = parse_body(req);
         const std::string reference = str_field(body, "reference_audio", true);
-        const std::string voice_dir = str_field(body, "voice_dir", true);
+        const voice_ref voice = voice_field(body);
+        if (voice.empty()) throw bad_request("missing field: voice_file or voice_dir");
         if (!std::filesystem::exists(reference)) {
             throw bad_request("reference_audio not found");
         }
 
         std::lock_guard<std::mutex> lock(engine_mutex);
         const auto t0 = std::chrono::steady_clock::now();
-        engine->save_voice(reference, voice_dir);
+        if (voice.is_file) engine->save_voice_file(reference, voice.path);
+        else               engine->save_voice(reference, voice.path);
         const double ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t0).count();
         // The profile at this path may be the installed one, now stale.
         installed_voice = installed_voice.empty() ? "" : "?";
-        res.set_content(json{{"voice_dir", voice_dir}, {"ms", ms}}.dump(), "application/json");
+        res.set_content(json{{voice.is_file ? "voice_file" : "voice_dir", voice.path}, {"ms", ms}}.dump(),
+                        "application/json");
     }));
 
     server.Post("/v1/generate", guarded([&](const httplib::Request & req, httplib::Response & res) {
         const json body = parse_body(req);
         const std::string text = str_field(body, "text", true);
         if (text.empty()) throw bad_request("text is empty");
-        const std::string voice_dir = str_field(body, "voice_dir", false);
+        const voice_ref voice = voice_field(body);
 
         SynthesisParams sp;
         sp.language = str_field(body, "language", false);
@@ -350,15 +375,18 @@ int main(int argc, char ** argv) {
         if (num_field(body, "exaggeration", 0.0, 1.0, v))   sp.exaggeration   = (float) v;
         if (num_field(body, "cfm_steps", 1, 100, v))        sp.cfm_steps      = (int) v;
 
-        if (!voice_dir.empty() && !std::filesystem::is_directory(voice_dir)) {
-            throw bad_request("voice_dir not found");
+        if (!voice.empty()) {
+            const bool found = voice.is_file ? std::filesystem::is_regular_file(voice.path)
+                                             : std::filesystem::is_directory(voice.path);
+            if (!found) throw bad_request(voice.is_file ? "voice_file not found" : "voice_dir not found");
         }
 
         std::lock_guard<std::mutex> lock(engine_mutex);
-        const std::string wanted = voice_dir.empty() ? "" : voice_stamp(voice_dir);
+        const std::string wanted = voice_stamp(voice);
         if (wanted != installed_voice) {
-            if (voice_dir.empty()) engine->use_builtin_voice();
-            else                   engine->set_voice_dir(voice_dir);
+            if (voice.empty())      engine->use_builtin_voice();
+            else if (voice.is_file) engine->set_voice_file(voice.path);
+            else                    engine->set_voice_dir(voice.path);
             installed_voice = wanted;
         }
 

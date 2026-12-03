@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -235,6 +236,86 @@ struct Engine::Impl {
         return v;
     }
 
+    // One-file voice profile: the magic, then each tensor as
+    //   u8 kind (0 = f32, 1 = i32) | u32 rows | u64 count | count * 4 bytes
+    // in the order speaker_emb, cond_tokens, embedding, prompt_token,
+    // prompt_feat (rows = mel frames for prompt_feat, 0 elsewhere).
+    // Little-endian, as every platform ggml runs on.
+    static constexpr const char * kVoiceMagic = "CBXVOICE1\n";
+
+    static void write_voice_file(const std::string & path, const VoiceData & v) {
+        const std::string tmp = path + ".tmp";
+        {
+            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+            if (!f) throw std::runtime_error("Engine: cannot write " + tmp);
+            f.write(kVoiceMagic, (std::streamsize) std::strlen(kVoiceMagic));
+            auto put = [&f](uint8_t kind, uint32_t rows, const void * data, uint64_t count) {
+                f.write((const char *) &kind, 1);
+                f.write((const char *) &rows, 4);
+                f.write((const char *) &count, 8);
+                f.write((const char *) data, (std::streamsize) (count * 4));
+            };
+            put(0, 0, v.speaker_emb.data(),  v.speaker_emb.size());
+            put(1, 0, v.cond_tokens.data(),  v.cond_tokens.size());
+            put(0, 0, v.embedding.data(),    v.embedding.size());
+            put(1, 0, v.prompt_token.data(), v.prompt_token.size());
+            put(0, (uint32_t) v.prompt_feat_rows, v.prompt_feat.data(), v.prompt_feat.size());
+            if (!f) throw std::runtime_error("Engine: write failed: " + tmp);
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp, path, ec);
+        if (ec) {
+            std::filesystem::remove(path, ec);
+            std::filesystem::rename(tmp, path, ec);
+            if (ec) throw std::runtime_error("Engine: cannot write " + path);
+        }
+    }
+
+    static VoiceData read_voice_file(const std::string & path) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) throw std::runtime_error("Engine: voice file not found: " + path);
+        const size_t magic_len = std::strlen(kVoiceMagic);
+        std::string magic(magic_len, '\0');
+        f.read(magic.data(), (std::streamsize) magic_len);
+        if (!f || magic != kVoiceMagic) {
+            throw std::runtime_error("Engine: not a voice file: " + path);
+        }
+        // Far above any real profile (prompt_feat of a 10 s reference is
+        // about 80k floats): refuses a damaged count before allocating.
+        constexpr uint64_t kMaxCount = 16u * 1024u * 1024u;
+        VoiceData v;
+        auto get = [&](uint8_t want, uint32_t & rows, void * (*alloc)(void *, uint64_t), void * ctx) {
+            uint8_t kind = 0; uint64_t count = 0;
+            f.read((char *) &kind, 1);
+            f.read((char *) &rows, 4);
+            f.read((char *) &count, 8);
+            if (!f || kind != want || count > kMaxCount) {
+                throw std::runtime_error("Engine: damaged voice file: " + path);
+            }
+            void * dst = alloc(ctx, count);
+            f.read((char *) dst, (std::streamsize) (count * 4));
+            if (!f) throw std::runtime_error("Engine: truncated voice file: " + path);
+        };
+        auto alloc_f = [](void * ctx, uint64_t n) -> void * {
+            auto * vec = (std::vector<float> *) ctx; vec->resize((size_t) n); return vec->data();
+        };
+        auto alloc_i = [](void * ctx, uint64_t n) -> void * {
+            auto * vec = (std::vector<int32_t> *) ctx; vec->resize((size_t) n); return vec->data();
+        };
+        uint32_t rows = 0;
+        get(0, rows, alloc_f, &v.speaker_emb);
+        get(1, rows, alloc_i, &v.cond_tokens);
+        get(0, rows, alloc_f, &v.embedding);
+        get(1, rows, alloc_i, &v.prompt_token);
+        get(0, rows, alloc_f, &v.prompt_feat);
+        v.prompt_feat_rows = (int) rows;
+        if (v.prompt_feat_rows < 0 ||
+            (size_t) v.prompt_feat_rows * 80 != v.prompt_feat.size()) {
+            throw std::runtime_error("Engine: damaged voice file: " + path);
+        }
+        return v;
+    }
+
     // Fills whatever `v` still lacks from `reference_audio`, with the
     // loaded models.  Needs the built-in cond length, so it must not run
     // while a voice with another length is installed (callers restore the
@@ -401,7 +482,21 @@ struct Engine::Impl {
         install_voice(std::move(v));
     }
 
-    void save_voice(const std::string & reference_audio, const std::string & dir) {
+    void set_voice_file(const std::string & path) {
+        VoiceData v = read_voice_file(path);
+        if (v.speaker_emb.empty() || v.cond_tokens.empty()) {
+            throw std::runtime_error("Engine: voice file lacks the T3 conditioning: " + path);
+        }
+        install_voice(std::move(v));
+    }
+
+    void save_voice_file(const std::string & reference_audio, const std::string & path) {
+        write_voice_file(path, voice_of(reference_audio));
+    }
+
+    // The complete profile of a reference recording, computed with the
+    // loaded models; the engine's current voice is not touched.
+    VoiceData voice_of(const std::string & reference_audio) {
         if (!std::filesystem::exists(reference_audio)) {
             throw std::runtime_error("Engine: reference_audio not found: " + reference_audio);
         }
@@ -415,6 +510,11 @@ struct Engine::Impl {
             throw std::runtime_error(
                 "Engine: the GGUFs lack the voice encoders needed to bake a voice");
         }
+        return v;
+    }
+
+    void save_voice(const std::string & reference_audio, const std::string & dir) {
+        const VoiceData v = voice_of(reference_audio);
         std::filesystem::create_directories(dir);
         npy_save_f32(dir + "/speaker_emb.npy",
                      {(int64_t) v.speaker_emb.size()}, v.speaker_emb.data());
@@ -776,6 +876,15 @@ SynthesisResult Engine::synthesize(const std::string & text,
 
 void Engine::set_voice_dir(const std::string & voice_dir) {
     pimpl_->set_voice_dir(voice_dir);
+}
+
+void Engine::set_voice_file(const std::string & voice_file) {
+    pimpl_->set_voice_file(voice_file);
+}
+
+void Engine::save_voice_file(const std::string & reference_audio,
+                             const std::string & voice_file) {
+    pimpl_->save_voice_file(reference_audio, voice_file);
 }
 
 void Engine::use_builtin_voice() {

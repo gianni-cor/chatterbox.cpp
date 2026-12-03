@@ -224,6 +224,9 @@ public:
     // tensor the T3 side needs is missing.
     void set_voice_dir(const std::string & voice_dir);
 
+    // The same from one file written by save_voice_file.
+    void set_voice_file(const std::string & voice_file);
+
     // Back to the reference voice embedded in the GGUFs.
     void use_builtin_voice();
 
@@ -232,6 +235,11 @@ public:
     // current voice is left unchanged.
     void save_voice(const std::string & reference_audio,
                     const std::string & voice_dir);
+
+    // The same profile as one file (the five tensors behind a small
+    // header), for hosts that keep a voice as a single file.
+    void save_voice_file(const std::string & reference_audio,
+                         const std::string & voice_file);
 
     // True when the loaded T3 is the multilingual model.
     bool is_multilingual() const;
