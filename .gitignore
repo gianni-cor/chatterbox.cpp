@@ -38,3 +38,4 @@ voices/
 ._*
 .cache/
 compile_commands.json
+dist/
