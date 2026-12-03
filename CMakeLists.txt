@@ -114,7 +114,7 @@ if (TTS_CPP_BUILD_EXECUTABLES)
     target_include_directories(chatterbox-server PRIVATE
         third_party/cpp-httplib third_party/nlohmann)
     if (WIN32)
-        target_link_libraries(chatterbox-server PRIVATE ws2_32)
+        target_link_libraries(chatterbox-server PRIVATE ws2_32 shell32)
     else()
         find_package(Threads REQUIRED)
         target_link_libraries(chatterbox-server PRIVATE Threads::Threads)

@@ -47,6 +47,11 @@
 
 #include "tts-cpp/chatterbox/engine.h"
 
+#ifdef _WIN32
+#include <clocale>
+#include <shellapi.h>
+#endif
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -239,7 +244,40 @@ std::string voice_stamp(const voice_ref & v) {
 
 } // namespace
 
+#ifdef _WIN32
+// Paths arrive as UTF-8 in requests, and the command line may hold names
+// outside the ANSI code page: take the arguments from the wide command
+// line as UTF-8 and make the C runtime (fopen, fstream, std::filesystem)
+// read narrow paths as UTF-8 too.
+std::vector<std::string> utf8_args() {
+    std::vector<std::string> out;
+    int n = 0;
+    wchar_t ** wargv = CommandLineToArgvW(GetCommandLineW(), &n);
+    if (!wargv) return out;
+    for (int i = 0; i < n; ++i) {
+        const int len = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+        std::string a(len > 0 ? (size_t) len - 1 : 0, ' ');
+        if (len > 1) WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, a.data(), len, nullptr, nullptr);
+        out.push_back(std::move(a));
+    }
+    LocalFree(wargv);
+    return out;
+}
+#endif
+
 int main(int argc, char ** argv) {
+#ifdef _WIN32
+    std::setlocale(LC_ALL, ".UTF-8");
+    // Numbers in JSON and logs keep the C format.
+    std::setlocale(LC_NUMERIC, "C");
+    std::vector<std::string> args = utf8_args();
+    std::vector<char *> arg_ptrs;
+    for (auto & a : args) arg_ptrs.push_back(a.data());
+    if (!arg_ptrs.empty()) {
+        argc = (int) arg_ptrs.size();
+        argv = arg_ptrs.data();
+    }
+#endif
     server_params params;
     if (!parse_args(argc, argv, params)) {
         usage(argv[0]);
